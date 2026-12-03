@@ -31,13 +31,21 @@ rex.action({
 	end,
 })
 
--- Run a client action then return to normal, like zellij's `X; SwitchToMode "normal"`.
+-- Run an action then return to normal, like zellij's `X; SwitchToMode "normal"`.
+-- Custom actions (no dot, Rex naming rule) go through rex.invoke because
+-- rex.client.queue only knows the client's built-in dotted actions.
 rex.action({
 	name = "mode_exit_after",
 	title = "Run Then Exit Mode",
 	args = { action = "string", args = "object?" },
 	run = function(ctx, args)
-		rex.client.queue(args.action, args.args)
+		assert(args.action ~= "", "action name is empty")
+		if args.action:find(".", 1, true) then
+			rex.client.queue(args.action, args.args)
+		else
+			local _, err = rex.invoke(args.action, args.args or {})
+			assert(not err, err)
+		end
 		rex.client.queue("client.mode.exit_all")
 	end,
 })
@@ -51,6 +59,122 @@ end
 local function bind_exit(mode, key, action, args)
 	rex.bind(mode .. "/" .. key, "mode_exit_after", { action = action, args = args })
 end
+
+-- Smart actions. They need the session layout, so they read it synchronously
+-- (rex.session.*) and queue client actions after, because a plain bind cannot branch.
+
+local direction_valid = { left = true, down = true, up = true, right = true }
+
+-- Resolves where focus is: zellij treats floating and tiled panes differently, so
+-- every smart action first needs the active window and the layer of the focused block.
+local function view_focus(view)
+	assert(view and view.active_window_id, "session view has no active window")
+	local window
+	for _, w in ipairs(view.windows or {}) do
+		if w.window_id == view.active_window_id or w.id == view.active_window_id then
+			window = w
+		end
+	end
+	assert(window, "active window not found in session view")
+	assert(window.focused_block_id, "active window has no focused block")
+	local layer_focused, count = nil, 0
+	for _, layer in ipairs(window.layers or {}) do
+		for _, block in ipairs(layer.blocks or {}) do
+			local block_id = type(block) == "table" and (block.block_id or block.id) or block
+			if block_id == window.focused_block_id then
+				layer_focused, count = layer, count + 1
+			end
+		end
+	end
+	assert(count == 1, "focused block must be in exactly one layer")
+	return window, layer_focused
+end
+
+local resize_step = 0.05
+local resize_size_min = 0.1
+
+-- Zellij resizes floats and tiles with the same keys. pane.resize only moves tiled
+-- borders, so floats go through session.resize_layer (bounds are window fractions).
+-- mode "shrink" pulls the edge on the given side inward (zellij's H/J/K/L).
+rex.action({
+	name = "pane_resize_smart",
+	title = "Resize Pane (tiled or floating)",
+	args = { direction = "string", mode = "string?" },
+	run = function(ctx, args)
+		assert(direction_valid[args.direction], "invalid direction")
+		local mode = args.mode or "grow"
+		assert(mode == "grow" or mode == "shrink", "invalid mode")
+		local view, err = rex.session.view({})
+		assert(view, err)
+		local _, layer = view_focus(view)
+		if layer.kind ~= "floating" then
+			rex.client.queue("pane.resize", { direction = args.direction })
+			return
+		end
+		-- Rex embeds Lua 5.1 (no `table.unpack`), so index the bounds directly.
+		local bounds = layer.bounds
+		assert(type(bounds) == "table" and #bounds == 4, "floating layer bounds must be {x, y, w, h}")
+		local x, y, w, h = bounds[1], bounds[2], bounds[3], bounds[4]
+		local delta = (mode == "grow") and resize_step or -resize_step
+		if args.direction == "left" then
+			x, w = x - delta, w + delta
+		elseif args.direction == "right" then
+			w = w + delta
+		elseif args.direction == "up" then
+			y, h = y - delta, h + delta
+		else
+			h = h + delta
+		end
+		-- Clamp so the float stays inside the window and never collapses.
+		x, y = math.max(0, x), math.max(0, y)
+		w = math.max(resize_size_min, math.min(w, 1 - x))
+		h = math.max(resize_size_min, math.min(h, 1 - y))
+		local layer_bounds_new = { x, y, w, h }
+		assert(w <= 1 and h <= 1)
+		local _, err_resize = rex.session.resize_layer({ layer_id = layer.layer_id, bounds = layer_bounds_new })
+		assert(not err_resize, err_resize)
+	end,
+})
+
+-- Zellij MoveFocusOrTab: alt+up/down move between panes and fall through to the
+-- previous/next tab at the edge. Focus change is detected by comparing focused blocks.
+rex.action({
+	name = "pane_focus_or_tab",
+	title = "Focus Pane or Switch Tab",
+	args = { direction = "string" },
+	run = function(ctx, args)
+		assert(args.direction == "up" or args.direction == "down", "direction must be up or down")
+		local view_before, err = rex.session.view({})
+		assert(view_before, err)
+		local window_before = view_focus(view_before)
+		local _, err_focus = rex.session.focus_direction({ direction = args.direction, wrap = false })
+		assert(not err_focus, err_focus)
+		local view_after, err_after = rex.session.view({})
+		assert(view_after, err_after)
+		local window_after = view_focus(view_after)
+		if window_after.focused_block_id == window_before.focused_block_id then
+			rex.client.queue(args.direction == "up" and "client.tab.previous" or "client.tab.next")
+		end
+	end,
+})
+
+-- Zellij ToggleFloatingPanes: with no float, create one; otherwise show/hide them all.
+rex.action({
+	name = "floating_toggle",
+	title = "Toggle Floating Panes",
+	run = function(ctx, args)
+		local view, err = rex.session.view({})
+		assert(view, err)
+		local window = view_focus(view)
+		local has_floating = false
+		for _, layer in ipairs(window.layers or {}) do
+			if layer.kind == "floating" then
+				has_floating = true
+			end
+		end
+		rex.client.queue(has_floating and "pane.minimize_all_floating" or "pane.new_floating")
+	end,
+})
 
 local dirs = {
 	h = "left",
@@ -83,10 +207,14 @@ for name, key in pairs(mode_key) do
 	rex.bind(key, "client.mode.enter", { name = name })
 end
 for key, d in pairs(dirs) do
-	rex.bind("alt+" .. key, "pane.focus", { direction = d })
+	if d == "up" or d == "down" then
+		rex.bind("alt+" .. key, "pane_focus_or_tab", { direction = d })
+	else
+		rex.bind("alt+" .. key, "pane.focus", { direction = d })
+	end
 end
 rex.bind("alt+n", "pane.split.auto")
-rex.bind("alt+f", "pane.minimize_all_floating")
+rex.bind("alt+f", "floating_toggle")
 rex.bind("alt+i", "client.tab.move.backward")
 rex.bind("alt+o", "client.tab.move.forward")
 
@@ -105,8 +233,8 @@ bind_exit("pane", "x", "pane.close")
 bind_exit("pane", "f", "pane.zoom")
 bind_exit("pane", "e", "pane.float")
 bind_exit("pane", "c", "pane.rename")
-bind_exit("pane", "p", "session.switch")
-bind_exit("pane", "w", "pane.minimize_all_floating")
+bind_exit("pane", "p", "client.tab.switch")
+bind_exit("pane", "w", "floating_toggle")
 
 -- Tab mode
 for _, key in ipairs({ "h", "k", "left", "up" }) do
@@ -125,8 +253,12 @@ bind_exit("tab", "b", "pane.move_to_tab")
 
 -- Resize and move modes
 for key, d in pairs(dirs) do
-	bind_stay("resize", key, "pane.resize", { direction = d })
+	bind_stay("resize", key, "pane_resize_smart", { direction = d })
 	bind_stay("move", key, "pane.move", { direction = d })
+end
+
+for _, key in ipairs({ "h", "j", "k", "l" }) do
+	bind_stay("resize", "shift+" .. key, "pane_resize_smart", { direction = dirs[key], mode = "shrink" })
 end
 
 -- Scroll mode (zellij scroll and search merged)
@@ -148,3 +280,4 @@ bind_exit("session", "w", "session.switch")
 bind_exit("session", "c", "client.settings")
 bind_exit("session", "a", "client.about")
 bind_exit("session", "f", "client.window.fullscreen.toggle")
+bind_exit("session", "/", "client.sidebar.toggle")
