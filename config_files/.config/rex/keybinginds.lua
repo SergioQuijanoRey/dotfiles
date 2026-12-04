@@ -15,8 +15,10 @@ local mode_key = {
 	locked = "ctrl+g",
 }
 local mode_names = { "pane", "tab", "resize", "move", "scroll", "session", "tmux", "locked" }
+-- "locked" is the exception: non-exclusive so unbound keys fall through to the
+-- terminal. The passthrough binds at the end of the file cover every Rex key.
 for _, name in ipairs(mode_names) do
-	rex.mode(name, { exclusive = true })
+	rex.mode(name, { exclusive = name ~= "locked" })
 end
 
 -- Jump from mode A straight to mode B. Without the exit_all first, modes would
@@ -202,21 +204,29 @@ for _, mode in ipairs(mode_names) do
 	end
 end
 
+-- Normal-level bind that also records the key, so locked mode can hand it back to
+-- the pane without keeping a second list in sync by hand.
+local keys_global = {}
+local function bind_global(key, action, args)
+	rex.bind(key, action, args)
+	keys_global[#keys_global + 1] = key
+end
+
 -- Normal level: mode entries and the zellij alt shortcuts.
 for name, key in pairs(mode_key) do
-	rex.bind(key, "client.mode.enter", { name = name })
+	bind_global(key, "client.mode.enter", { name = name })
 end
 for key, d in pairs(dirs) do
 	if d == "up" or d == "down" then
-		rex.bind("alt+" .. key, "pane_focus_or_tab", { direction = d })
+		bind_global("alt+" .. key, "pane_focus_or_tab", { direction = d })
 	else
-		rex.bind("alt+" .. key, "pane.focus", { direction = d })
+		bind_global("alt+" .. key, "pane.focus", { direction = d })
 	end
 end
-rex.bind("alt+n", "pane.split.auto")
-rex.bind("alt+f", "floating_toggle")
-rex.bind("alt+i", "client.tab.move.backward")
-rex.bind("alt+o", "client.tab.move.forward")
+bind_global("alt+n", "pane.split.auto")
+bind_global("alt+f", "floating_toggle")
+bind_global("alt+i", "client.tab.move.backward")
+bind_global("alt+o", "client.tab.move.forward")
 
 -- Locked: only ctrl+g exits; escape goes to the app (nvim) instead of leaving.
 rex.bind("locked/ctrl+g", "client.mode.exit_all")
@@ -281,3 +291,45 @@ bind_exit("session", "c", "client.settings")
 bind_exit("session", "a", "client.about")
 bind_exit("session", "f", "client.window.fullscreen.toggle")
 bind_exit("session", "s", "client.sidebar.toggle")
+
+-- Windows client defaults (super = ctrl), minus the copy/ mode keys and ctrl+g.
+-- rex.bindings() cannot see client defaults, so they are listed by hand: refresh
+-- from [keybinds] in %LOCALAPPDATA%\Superlogical\Rex\default_config.ini after Rex updates.
+local keys_default_win32 = {
+	"ctrl+shift+p", "ctrl+shift+o", "ctrl+,", "f1", "f6", "ctrl+shift+,",
+	"ctrl+k", "ctrl+p", "ctrl+shift+f",
+	"ctrl+shift+t", "ctrl+tab", "ctrl+shift+]", "ctrl+shift+tab", "ctrl+shift+[",
+	"ctrl+shift+pageup", "ctrl+shift+pagedown",
+	"ctrl+shift+1", "ctrl+shift+2", "ctrl+shift+3", "ctrl+shift+4", "ctrl+shift+5",
+	"ctrl+shift+6", "ctrl+shift+7", "ctrl+shift+8", "ctrl+shift+9",
+	"ctrl+d", "ctrl+shift+d", "ctrl+alt+enter", "ctrl+alt+m", "ctrl+alt+shift+enter",
+	"ctrl+]", "ctrl+[", "ctrl+alt+shift+[", "ctrl+alt+shift+]",
+	"ctrl+alt+shift+up", "ctrl+alt+shift+left", "ctrl+alt+shift+down", "ctrl+alt+shift+right",
+	"ctrl+shift+enter", "ctrl+shift+w",
+	"ctrl+shift+c", "ctrl+c", "ctrl+shift+v", "ctrl+v", "shift+insert",
+	"ctrl+shift+k", "ctrl+shift+a",
+	"shift+pageup", "ctrl+pageup", "shift+pagedown", "ctrl+pagedown", "ctrl+home", "ctrl+end",
+	"ctrl+f", "f3", "shift+f3", "ctrl+shift+i", "ctrl+shift+g",
+	"ctrl+insert", "ctrl+shift+insert", "ctrl+shift+m",
+	"ctrl+n", "f11", "alt+enter",
+	"ctrl+/", "ctrl+.", "ctrl+shift+s", "ctrl+-", "ctrl+0", "ctrl+shift+n", "ctrl+alt+t",
+}
+
+-- Locked = zellij passthrough: every key Rex would handle is re-sent to the pane as-is.
+-- Mode bindings are checked before global and default ones, so this overrides them.
+-- ctrl+g is skipped so locked can always be left.
+local keys_locked_passthrough = {}
+local key_seen = {}
+for _, list in ipairs({ keys_global, keys_default_win32 }) do
+	for _, key in ipairs(list) do
+		if key ~= mode_key.locked and not key_seen[key] then
+			key_seen[key] = true
+			keys_locked_passthrough[#keys_locked_passthrough + 1] = key
+		end
+	end
+end
+assert(#keys_locked_passthrough > 0, "locked passthrough list is empty")
+assert(not key_seen[mode_key.locked], "ctrl+g must stay out of the passthrough")
+for _, key in ipairs(keys_locked_passthrough) do
+	rex.bind("locked/" .. key, "pane.send_key", { key = key })
+end
