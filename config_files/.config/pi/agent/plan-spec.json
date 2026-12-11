@@ -1,0 +1,31 @@
+{
+  "planningModel": "anthropic/claude-opus-5-5",
+  "planningThinking": "high",
+  "implementationModel": "anthropic/claude-sonnet-5-5",
+  "implementationThinking": "medium",
+  "extraReadOnlyTools": [],
+  "requiredSections": [
+    {
+      "name": "Goal",
+      "description": "what improves and who benefits (outcome, not steps)."
+    },
+    {
+      "name": "Non-Goals",
+      "description": "work readers could expect that this plan leaves out."
+    },
+    {
+      "name": "Changes",
+      "description": "grouped by behavior; include chosen approach, interfaces, config, compatibility, edge cases."
+    },
+    {
+      "name": "Verification",
+      "description": "concrete checks with expected results, covering success and failure cases."
+    },
+    {
+      "name": "Assumptions",
+      "description": "defaults chosen on the user's behalf and their impact."
+    }
+  ],
+  "plansDir": ".pi/plans",
+  "accentColor": "#a855f7"
+}

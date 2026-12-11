@@ -1,0 +1,429 @@
+/**
+ * plan-spec: read-only planning mode that ends in a plan_spec_<timestamp>.md file,
+ * followed by a guided choice of how to run the implementation.
+ *
+ * Why this exists: planning should be cheap to tweak (prompts/planning.md, plan-spec.json),
+ * impossible to turn into accidental writes, and hand a self-contained spec to the
+ * implementation agent (often a different model with a fresh context).
+ *
+ * plan-spec.json `requiredSections` defines the spec contract (names, descriptions, order):
+ * it drives the planning prompt, the submit_plan schema and the submit_plan validation.
+ */
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
+import { Markdown, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { isSafeBash } from "./safe-bash.ts";
+import { type Section, sectionsCheck, sectionsNamesInline, sectionsNormalize, sectionsRender } from "./sections.ts";
+
+const EXT_DIR = path.dirname(new URL(import.meta.url).pathname);
+const CONFIG_PATH = path.join(os.homedir(), ".pi", "agent", "plan-spec.json");
+const STATUS_KEY = "plan-spec";
+const CONTEXT_TYPE = "plan-spec-context";
+const ENTRY_TYPE = "plan-spec";
+// Tool shipped by npm:@juicesharp/rpiv-ask-user-question (installed via `pi install`).
+const ASK_TOOL = "ask_user_question";
+
+interface Config {
+	planningModel: string;
+	planningThinking: string;
+	implementationModel: string;
+	implementationThinking: string;
+	extraReadOnlyTools: string[];
+	requiredSections: Section[];
+	plansDir: string;
+	accentColor: string;
+}
+
+const DEFAULT_CONFIG: Config = {
+	planningModel: "anthropic/claude-opus-5-5",
+	planningThinking: "high",
+	implementationModel: "anthropic/claude-sonnet-5-5",
+	implementationThinking: "medium",
+	extraReadOnlyTools: [],
+	requiredSections: [
+		{ name: "Goal", description: "what improves and who benefits (outcome, not steps)." },
+		{ name: "Non-Goals", description: "work readers could expect that this plan leaves out." },
+		{
+			name: "Changes",
+			description: "grouped by behavior; include chosen approach, interfaces, config, compatibility, edge cases.",
+		},
+		{ name: "Verification", description: "concrete checks with expected results, covering success and failure cases." },
+		{ name: "Assumptions", description: "defaults chosen on the user's behalf and their impact." },
+	],
+	plansDir: ".pi/plans",
+	accentColor: "#a855f7",
+};
+
+/** Config is re-read on every use so edits apply without /reload. Creates defaults on first run. */
+function loadConfig(): Config {
+	if (!fs.existsSync(CONFIG_PATH)) {
+		fs.writeFileSync(CONFIG_PATH, `${JSON.stringify(DEFAULT_CONFIG, null, 2)}\n`);
+		return { ...DEFAULT_CONFIG };
+	}
+	try {
+		const merged = { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8")) };
+		// A broken section list must never disable validation or produce an empty prompt list.
+		merged.requiredSections = sectionsNormalize(merged.requiredSections) ?? DEFAULT_CONFIG.requiredSections;
+		return merged;
+	} catch {
+		return { ...DEFAULT_CONFIG };
+	}
+}
+
+function readPrompt(name: string): string {
+	return fs.readFileSync(path.join(EXT_DIR, "prompts", name), "utf8");
+}
+
+function expandHome(p: string): string {
+	return p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p;
+}
+
+function timestamp(): string {
+	const d = new Date();
+	const p = (n: number) => String(n).padStart(2, "0");
+	return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function ansiFg(hex: string): (s: string) => string {
+	const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
+	if (!m) return (s) => s;
+	const [r, g, b] = [m[1], m[2], m[3]].map((h) => Number.parseInt(h, 16));
+	return (s) => `\x1b[38;2;${r};${g};${b}m${s}\x1b[39m`;
+}
+
+function latestSpec(plansDir: string): string | undefined {
+	if (!fs.existsSync(plansDir)) return undefined;
+	const files = fs.readdirSync(plansDir).filter((f) => /^plan_spec_.*\.md$/.test(f)).sort();
+	return files.length ? path.join(plansDir, files[files.length - 1]) : undefined;
+}
+
+interface SavedState {
+	tools: string[];
+	model?: string;
+	thinking?: string;
+}
+
+export default function planSpecExtension(pi: ExtensionAPI): void {
+	let planning = false;
+	let saved: SavedState | undefined;
+	let specSubmitted: string | undefined;
+	let cwd = process.cwd();
+
+	// ---------------------------------------------------------------- helpers
+
+	function plansDirAbs(cfg: Config): string {
+		return path.resolve(cwd, cfg.plansDir);
+	}
+
+	/** Tools allowed while planning. Anything else is dropped, whatever other extensions registered. */
+	function planningTools(cfg: Config): string[] {
+		const all = pi.getAllTools().map((t: any) => t.name as string);
+		const base = ["read", "grep", "find", "ls", "bash", "submit_plan", ASK_TOOL, ...cfg.extraReadOnlyTools];
+		const web = all.filter((n) => /^(web_|fetch|search|get_search)/.test(n));
+		return [...new Set([...base, ...web])].filter((n) => all.includes(n));
+	}
+
+	async function applyModel(ctx: ExtensionContext, spec: string, thinking: string): Promise<void> {
+		const [provider, ...rest] = spec.split("/");
+		const model = ctx.modelRegistry.find(provider, rest.join("/"));
+		if (!model) return void ctx.ui.notify(`plan-spec: model not found: ${spec}. Keeping current model.`, "warning");
+		const ok = await pi.setModel(model);
+		if (!ok) return void ctx.ui.notify(`plan-spec: no auth for ${spec}. Keeping current model.`, "warning");
+		pi.setThinkingLevel(thinking as any);
+	}
+
+	function applyPlanningUi(ctx: ExtensionContext, cfg: Config): void {
+		const color = ansiFg(cfg.accentColor);
+		ctx.ui.setStatus(STATUS_KEY, color("\x1b[1m PLAN MODE (read-only) \x1b[22m"));
+		ctx.ui.setWorkingMessage("Planning...");
+		// The border getter ignores reassignments so pi's own border updates cannot undo the purple.
+		class PlanEditor extends CustomEditor {
+			constructor(tui: any, theme: any, kb: any) {
+				super(tui, theme, kb);
+				Object.defineProperty(this, "borderColor", { get: () => color, set: () => {}, configurable: true });
+			}
+		}
+		ctx.ui.setEditorComponent((tui: any, theme: any, kb: any) => new PlanEditor(tui, theme, kb));
+	}
+
+	function clearUi(ctx: ExtensionContext): void {
+		ctx.ui.setStatus(STATUS_KEY, undefined);
+		ctx.ui.setWorkingMessage();
+		ctx.ui.setEditorComponent(undefined);
+	}
+
+	function persist(): void {
+		pi.appendEntry(ENTRY_TYPE, { planning, saved });
+	}
+
+	async function enterPlanning(ctx: ExtensionContext): Promise<void> {
+		const cfg = loadConfig();
+		if (!planning) {
+			saved = {
+				tools: pi.getActiveTools(),
+				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				thinking: pi.getThinkingLevel(),
+			};
+			planning = true;
+			await applyModel(ctx, cfg.planningModel, cfg.planningThinking);
+		}
+		pi.setActiveTools(planningTools(cfg));
+		applyPlanningUi(ctx, cfg);
+		persist();
+	}
+
+	async function leavePlanning(ctx: ExtensionContext, opts: { restoreModel: boolean }): Promise<void> {
+		if (planning && saved) {
+			pi.setActiveTools(saved.tools);
+			if (opts.restoreModel && saved.model) await applyModel(ctx, saved.model, saved.thinking ?? "medium");
+		}
+		planning = false;
+		saved = undefined;
+		clearUi(ctx);
+		persist();
+	}
+
+	// ---------------------------------------------------------------- submit_plan tool
+
+	// Fixed at registration: JSON edits reach this schema text only after /reload, while the prompt
+	// and the validation are live. Acceptable because the injected prompt carries the same list.
+	const sectionsAtRegistration = sectionsNamesInline(loadConfig().requiredSections);
+
+	pi.registerTool({
+		name: "submit_plan",
+		label: "Submit plan",
+		description:
+			"Finish planning: save the decision-complete spec as plan_spec_<timestamp>.md. Call exactly once, only when no decision remains open.",
+		parameters: Type.Object({
+			title: Type.String({ description: "Short plan title" }),
+			markdown: Type.String({
+				description: `Full plan spec in Markdown starting with "# <title>". Required ## sections, in this order: ${sectionsAtRegistration}.`,
+			}),
+		}),
+		async execute(_id: string, params: { title: string; markdown: string }) {
+			const fail = (text: string) => ({ content: [{ type: "text", text }], details: {}, isError: true });
+			if (!planning) return fail("submit_plan is only available in planning mode.");
+			const cfg = loadConfig();
+			const md = params.markdown ?? "";
+			if (md.trim() === "") return fail("The plan markdown is empty.");
+			const problems = sectionsCheck(md, cfg.requiredSections);
+			if (problems.length) return fail(`Plan rejected. ${problems.join(" ")} Fix and call submit_plan again.`);
+
+			const dir = plansDirAbs(cfg);
+			fs.mkdirSync(dir, { recursive: true });
+			let file = path.join(dir, `plan_spec_${timestamp()}.md`);
+			// Never overwrite: two plans inside the same second get a suffix.
+			for (let n = 1; fs.existsSync(file); n++) file = path.join(dir, `plan_spec_${timestamp()}_${n}.md`);
+			const tmp = `${file}.tmp`;
+			fs.writeFileSync(tmp, md.endsWith("\n") ? md : `${md}\n`);
+			fs.renameSync(tmp, file);
+			specSubmitted = file;
+			return {
+				content: [{ type: "text", text: `Plan saved to ${file}. Stop now and wait for the user's decision.` }],
+				details: { path: file },
+				terminate: true,
+			};
+		},
+	});
+
+	// ---------------------------------------------------------------- guards and context
+
+	pi.on("tool_call", async (event: any) => {
+		if (!planning) return;
+		const cfg = loadConfig();
+		if (!planningTools(cfg).includes(event.toolName)) {
+			return { block: true, reason: `Plan mode is read-only: tool "${event.toolName}" is not allowed.` };
+		}
+		if (event.toolName === "bash") {
+			const verdict = isSafeBash(String(event.input?.command ?? ""));
+			if (!verdict.ok) {
+				return {
+					block: true,
+					reason: `Plan mode: bash command blocked (${verdict.reason}). Use read-only commands or ask the user.\nCommand: ${event.input?.command}`,
+				};
+			}
+		}
+	});
+
+	pi.on("before_agent_start", async (event: any) => {
+		if (!planning || event.messageType !== "user") return;
+		const cfg = loadConfig();
+		const sections = sectionsRender(cfg.requiredSections);
+		return {
+			message: {
+				customType: CONTEXT_TYPE,
+				content: readPrompt("planning.md").replace("{{required_sections}}", sections),
+				display: false,
+			},
+		};
+	});
+
+	// Drop stale planning instructions once we left planning mode.
+	pi.on("context", async (event: any) => {
+		if (planning) return;
+		return { messages: event.messages.filter((m: any) => m.customType !== CONTEXT_TYPE) };
+	});
+
+	// ---------------------------------------------------------------- plan review and decision
+
+	async function showSpec(ctx: ExtensionContext, file: string): Promise<void> {
+		const text = fs.readFileSync(file, "utf8");
+		await ctx.ui.custom<void>((tui: any, theme: any, _kb: any, done: () => void) => {
+			const md = new Markdown(text, 1, 1, getMarkdownTheme());
+			let top = 0;
+			return {
+				render(width: number): string[] {
+					const lines = md.render(width);
+					const rows = Math.max(8, (tui.terminal?.rows ?? 30) - 4);
+					top = Math.max(0, Math.min(top, Math.max(0, lines.length - rows)));
+					const header = theme.fg("accent", truncateToWidth(` ${file}`, width));
+					const footer = theme.fg("dim", " up/down/pgup/pgdn scroll, enter or esc to continue");
+					return [header, ...lines.slice(top, top + rows), footer];
+				},
+				handleInput(data: string): void {
+					if (matchesKey(data, "enter") || matchesKey(data, "escape") || data === "q") return done();
+					if (matchesKey(data, "up") || data === "k") top -= 1;
+					else if (matchesKey(data, "down") || data === "j") top += 1;
+					else if (matchesKey(data, "pageUp")) top -= 15;
+					else if (matchesKey(data, "pageDown") || data === " ") top += 15;
+					tui.requestRender?.();
+				},
+				invalidate() {
+					md.invalidate?.();
+				},
+			};
+		});
+	}
+
+	pi.on("agent_settled", async (_event: any, ctx: ExtensionContext) => {
+		if (!planning || !specSubmitted) return;
+		const file = specSubmitted;
+		specSubmitted = undefined;
+		if (!ctx.hasUI) return void console.log(`plan-spec: saved ${file}`);
+
+		await showSpec(ctx, file);
+		const cfg = loadConfig();
+		const FRESH = `1. Implement in a FRESH context with ${cfg.implementationModel} (recommended)`;
+		const SAME = `2. Implement in this SAME context (stays on ${cfg.planningModel}: keeps the prompt cache; switching model would re-read all context uncached, slower and costlier)`;
+		const COMPACT = `3. COMPACT context, then implement with ${cfg.implementationModel} (compaction runs on ${cfg.planningModel}, then the model switches on the small summary, so the cache loss is cheap)`;
+		const STOP = "4. Stop: I will review the spec manually and run /plan execute later";
+		const choice = await ctx.ui.select(`Plan saved: ${file}\nWhat next?`, [FRESH, SAME, COMPACT, STOP]);
+		const flag = choice === FRESH ? "--fresh" : choice === SAME ? "--same" : choice === COMPACT ? "--compact" : undefined;
+		if (!flag) {
+			await leavePlanning(ctx, { restoreModel: true });
+			ctx.ui.notify(`Spec kept at ${file}. Run: /plan execute @${file}`, "info");
+			return;
+		}
+		// newSession/compact need a command context, so dispatch through the command.
+		pi.sendUserMessage(`/plan execute @${file} ${flag}`, { expandPromptTemplates: true });
+	});
+
+	// ---------------------------------------------------------------- execution
+
+	async function execute(args: string, ctx: any): Promise<void> {
+		const cfg = loadConfig();
+		const tokens = args.split(/\s+/).filter(Boolean);
+		const flag = tokens.find((t) => /^--(fresh|same|compact)$/.test(t)) ?? "--fresh";
+		const fileTok = tokens.find((t) => !t.startsWith("--"));
+		const file = fileTok ? path.resolve(cwd, expandHome(fileTok.replace(/^@/, ""))) : latestSpec(plansDirAbs(cfg));
+		if (!file || !fs.existsSync(file)) {
+			return void ctx.ui.notify(file ? `Spec not found: ${file}` : `No plan_spec_*.md in ${plansDirAbs(cfg)}`, "error");
+		}
+		const spec = fs.readFileSync(file, "utf8");
+		if (spec.trim() === "") return void ctx.ui.notify(`Spec is empty: ${file}`, "error");
+
+		const kickoff = (inline: boolean) =>
+			readPrompt("implementation.md")
+				.replace("{{spec_path}}", file)
+				.replace("{{spec}}", inline ? spec : "(The full spec is already in this conversation above; re-read the file if unsure.)");
+		const label = ctx.ui.theme ? ansiFg(cfg.accentColor)(` IMPLEMENTING ${path.basename(file)} `) : "";
+
+		if (flag === "--same") {
+			await leavePlanning(ctx, { restoreModel: false });
+			ctx.ui.setStatus(STATUS_KEY, label);
+			pi.sendUserMessage(kickoff(false));
+		} else if (flag === "--compact") {
+			ctx.ui.notify("Compacting context before implementation...", "info");
+			ctx.compact({
+				customInstructions: `Preserve the spec file path (${file}) and all decisions made while planning.`,
+				onComplete: async () => {
+					await leavePlanning(ctx, { restoreModel: false });
+					await applyModel(ctx, cfg.implementationModel, cfg.implementationThinking);
+					ctx.ui.setStatus(STATUS_KEY, label);
+					pi.sendUserMessage(kickoff(true));
+				},
+				onError: (e: Error) => ctx.ui.notify(`Compaction failed: ${e.message}. Staying in planning mode.`, "error"),
+			});
+		} else {
+			// Fresh session: restore the user's tools first, then pick the implementation model,
+			// which the new session inherits.
+			await leavePlanning(ctx, { restoreModel: true });
+			await applyModel(ctx, cfg.implementationModel, cfg.implementationThinking);
+			const prompt = kickoff(true);
+			await ctx.newSession({
+				parentSession: ctx.sessionManager.getSessionFile(),
+				withSession: async (c: any) => {
+					c.ui.setStatus(STATUS_KEY, label);
+					await c.sendUserMessage(prompt);
+				},
+			});
+		}
+	}
+
+	// ---------------------------------------------------------------- /plan command
+
+	pi.registerCommand("plan", {
+		description: "Read-only planning mode. /plan [text|@file] | execute [@spec] | off",
+		getArgumentCompletions: (prefix: string) => {
+			const items = ["execute", "off"].filter((i) => i.startsWith(prefix)).map((i) => ({ value: i, label: i }));
+			return items.length ? items : null;
+		},
+		handler: async (rawArgs: string, ctx: any) => {
+			cwd = ctx.cwd ?? cwd;
+			const args = (rawArgs ?? "").trim();
+
+			if (args === "off") {
+				await leavePlanning(ctx, { restoreModel: true });
+				return void ctx.ui.notify("Plan mode off.", "info");
+			}
+			if (args === "execute" || args.startsWith("execute ")) return execute(args.slice("execute".length), ctx);
+
+			let prompt = args;
+			if (args.startsWith("@")) {
+				const [fileTok, ...extra] = args.split(/\s+/);
+				const file = path.resolve(cwd, expandHome(fileTok.slice(1)));
+				try {
+					prompt = `${fs.readFileSync(file, "utf8")}\n${extra.join(" ")}`.trim();
+				} catch {
+					return void ctx.ui.notify(`Cannot read prompt file: ${file}`, "error");
+				}
+			}
+
+			await enterPlanning(ctx);
+			if (prompt) pi.sendUserMessage(prompt);
+			else ctx.ui.notify("Plan mode on. Describe what you want to plan.", "info");
+		},
+	});
+
+	// ---------------------------------------------------------------- session restore
+
+	pi.on("session_start", async (_event: any, ctx: ExtensionContext) => {
+		cwd = ctx.cwd ?? cwd;
+		const entry = ctx.sessionManager
+			.getEntries()
+			.filter((e: any) => e.type === "custom" && e.customType === ENTRY_TYPE)
+			.pop() as any;
+		if (entry?.data?.planning) {
+			planning = true;
+			saved = entry.data.saved;
+			const cfg = loadConfig();
+			pi.setActiveTools(planningTools(cfg));
+			applyPlanningUi(ctx, cfg);
+		}
+	});
+}
