@@ -94,6 +94,111 @@ end
 
 local resize_step = 0.05
 local resize_size_min = 0.1
+local ratio_min = 0.1
+
+-- Layout leaves name their block either as `block_id` or as `block` (string or table).
+local function node_block_id(node)
+	local b = node.block_id or node.block
+	if type(b) == "table" then
+		b = b.block_id or b.id
+	end
+	return b
+end
+
+-- Rects arrive as {x, y, w, h} (like layer bounds) or as a keyed table.
+local function node_rect(node)
+	local r = node.rect
+	assert(type(r) == "table", "layout node has no rect")
+	return r[1] or r.x, r[2] or r.y, r[3] or r.w or r.width, r[4] or r.h or r.height
+end
+
+local function node_block_first(node)
+	while node.split do
+		node = node.split.before
+	end
+	return node_block_id(node)
+end
+
+-- Finds, per side, the nearest ancestor split whose border is that edge of the block.
+-- Without it a resize cannot know which border to move; a side with no split touches
+-- the window border and stays absent (zellij does nothing there either).
+local function layout_edges(layout, block_id)
+	assert(layout and block_id, "layout and block_id are required")
+	local edges, found = {}, 0
+	local function walk(node, ancestors)
+		if node.split then
+			local sp = node.split
+			ancestors[#ancestors + 1] = { node = node, side_in = "before" }
+			walk(sp.before, ancestors)
+			ancestors[#ancestors].side_in = "after"
+			walk(sp.after, ancestors)
+			ancestors[#ancestors] = nil
+		elseif node_block_id(node) == block_id then
+			found = found + 1
+			-- Innermost ancestor first: later (deeper) entries must win, so iterate outward.
+			for i = #ancestors, 1, -1 do
+				local a = ancestors[i]
+				local sp = a.node.split
+				local side
+				if sp.direction == "horizontal" then
+					side = (a.side_in == "after") and "left" or "right"
+				else
+					side = (a.side_in == "after") and "up" or "down"
+				end
+				if not edges[side] then
+					edges[side] = { node = a.node, side_in = a.side_in }
+				end
+			end
+		end
+	end
+	walk(layout, {})
+	assert(found == 1, "focused block must appear exactly once in the tiled layout")
+	return edges
+end
+
+-- Moves one edge of the focused tiled block by delta (window fraction, + grows).
+-- Splits store a ratio of their own rect, so the step is rescaled before applying.
+local function pane_edge_move(layer, block_id, side, delta)
+	assert(direction_valid[side], "invalid side")
+	local edge = layout_edges(layer.layout, block_id)[side]
+	if not edge then
+		return
+	end
+	local sp = edge.node.split
+	local _, _, rw, rh = node_rect(edge.node)
+	local extent = (sp.direction == "horizontal") and rw or rh
+	assert(extent and extent > 0, "split rect has no extent")
+	-- Growing a block in `before` raises the ratio; in `after` it lowers it.
+	local ratio_delta = (edge.side_in == "before") and delta / extent or -delta / extent
+	local ratio = math.max(ratio_min, math.min(1 - ratio_min, sp.ratio + ratio_delta))
+	local other = (edge.side_in == "before") and sp.after or sp.before
+	local before_id = (edge.side_in == "before") and block_id or node_block_first(other)
+	local after_id = (edge.side_in == "before") and node_block_first(other) or block_id
+	local _, err = rex.session.resize_pane({
+		direction = sp.direction,
+		before_block_id = before_id,
+		after_block_id = after_id,
+		ratio = ratio,
+	})
+	assert(not err, err)
+end
+
+-- Shared float rule: stay inside the window and never collapse.
+local function layer_bounds_set(layer, x, y, w, h)
+	x, y = math.max(0, x), math.max(0, y)
+	w = math.max(resize_size_min, math.min(w, 1 - x))
+	h = math.max(resize_size_min, math.min(h, 1 - y))
+	assert(w <= 1 and h <= 1)
+	local _, err = rex.session.resize_layer({ layer_id = layer.layer_id, bounds = { x, y, w, h } })
+	assert(not err, err)
+end
+
+-- Rex embeds Lua 5.1 (no `table.unpack`), so index the bounds directly.
+local function layer_bounds_get(layer)
+	local bounds = layer.bounds
+	assert(type(bounds) == "table" and #bounds == 4, "floating layer bounds must be {x, y, w, h}")
+	return bounds[1], bounds[2], bounds[3], bounds[4]
+end
 
 -- Zellij resizes floats and tiles with the same keys. pane.resize only moves tiled
 -- borders, so floats go through session.resize_layer (bounds are window fractions).
@@ -108,16 +213,18 @@ rex.action({
 		assert(mode == "grow" or mode == "shrink", "invalid mode")
 		local view, err = rex.session.view({})
 		assert(view, err)
-		local _, layer = view_focus(view)
+		local window, layer = view_focus(view)
+		local delta = (mode == "grow") and resize_step or -resize_step
 		if layer.kind ~= "floating" then
-			rex.client.queue("pane.resize", { direction = args.direction })
+			if mode == "grow" then
+				rex.client.queue("pane.resize", { direction = args.direction })
+			elseif not window.tiled_zoomed_block_id then
+				-- pane.resize cannot shrink, so move the edge through the layout tree.
+				pane_edge_move(layer, window.focused_block_id, args.direction, delta)
+			end
 			return
 		end
-		-- Rex embeds Lua 5.1 (no `table.unpack`), so index the bounds directly.
-		local bounds = layer.bounds
-		assert(type(bounds) == "table" and #bounds == 4, "floating layer bounds must be {x, y, w, h}")
-		local x, y, w, h = bounds[1], bounds[2], bounds[3], bounds[4]
-		local delta = (mode == "grow") and resize_step or -resize_step
+		local x, y, w, h = layer_bounds_get(layer)
 		if args.direction == "left" then
 			x, w = x - delta, w + delta
 		elseif args.direction == "right" then
@@ -127,14 +234,38 @@ rex.action({
 		else
 			h = h + delta
 		end
-		-- Clamp so the float stays inside the window and never collapses.
-		x, y = math.max(0, x), math.max(0, y)
-		w = math.max(resize_size_min, math.min(w, 1 - x))
-		h = math.max(resize_size_min, math.min(h, 1 - y))
-		local layer_bounds_new = { x, y, w, h }
-		assert(w <= 1 and h <= 1)
-		local _, err_resize = rex.session.resize_layer({ layer_id = layer.layer_id, bounds = layer_bounds_new })
-		assert(not err_resize, err_resize)
+		layer_bounds_set(layer, x, y, w, h)
+	end,
+})
+
+-- Zellij Resize Increase/Decrease: the focused pane grows (or shrinks) on every side
+-- that has a neighbour; floats do the same on all four edges.
+rex.action({
+	name = "pane_resize_all",
+	title = "Resize Pane On All Sides",
+	args = { mode = "string" },
+	run = function(ctx, args)
+		assert(args.mode == "grow" or args.mode == "shrink", "invalid mode")
+		local view, err = rex.session.view({})
+		assert(view, err)
+		local window, layer = view_focus(view)
+		-- Zoomed panes hide their real size, so resizing would be invisible.
+		if window.tiled_zoomed_block_id then
+			return
+		end
+		local delta = (args.mode == "grow") and resize_step or -resize_step
+		if layer.kind == "floating" then
+			local x, y, w, h = layer_bounds_get(layer)
+			layer_bounds_set(layer, x - delta, y - delta, w + 2 * delta, h + 2 * delta)
+			return
+		end
+		for _, side in ipairs({ "left", "right", "up", "down" }) do
+			-- Each move changes ratios, so re-read the view to keep rects current.
+			local view_now, err_now = rex.session.view({})
+			assert(view_now, err_now)
+			local window_now, layer_now = view_focus(view_now)
+			pane_edge_move(layer_now, window_now.focused_block_id, side, delta)
+		end
 	end,
 })
 
@@ -206,10 +337,14 @@ end
 
 -- Normal-level bind that also records the key, so locked mode can hand it back to
 -- the pane without keeping a second list in sync by hand.
+-- key_send is what locked mode sends to the pane when the bound key is a physical-key
+-- code (e.g. alt+[BracketRight]) that send_key may not accept; it defaults to the key.
 local keys_global = {}
-local function bind_global(key, action, args)
+local keys_send = {}
+local function bind_global(key, action, args, key_send)
 	rex.bind(key, action, args)
 	keys_global[#keys_global + 1] = key
+	keys_send[key] = key_send
 end
 
 -- Normal level: mode entries and the zellij alt shortcuts.
@@ -227,6 +362,14 @@ bind_global("alt+n", "pane.split.auto")
 bind_global("alt+f", "floating_toggle")
 bind_global("alt+i", "client.tab.move.backward")
 bind_global("alt+o", "client.tab.move.forward")
+
+-- Zellij Alt +/-. The Spanish layout has + and - unshifted, so + is the physical
+-- [BracketRight] key (rex matches on the unshifted key); = is the US/zellij default.
+bind_global("alt+[BracketRight]", "pane_resize_all", { mode = "grow" }, "alt++")
+bind_global("alt+=", "pane_resize_all", { mode = "grow" })
+bind_global("alt+[NumpadAdd]", "pane_resize_all", { mode = "grow" }, "alt++")
+bind_global("alt+-", "pane_resize_all", { mode = "shrink" })
+bind_global("alt+[NumpadSubtract]", "pane_resize_all", { mode = "shrink" }, "alt+-")
 
 -- Locked: only ctrl+g exits; escape goes to the app (nvim) instead of leaving.
 rex.bind("locked/ctrl+g", "client.mode.exit_all")
@@ -267,6 +410,13 @@ for key, d in pairs(dirs) do
 	bind_stay("move", key, "pane.move", { direction = d })
 end
 
+for _, key in ipairs({ "[BracketRight]", "=", "[NumpadAdd]" }) do
+	bind_stay("resize", key, "pane_resize_all", { mode = "grow" })
+end
+for _, key in ipairs({ "-", "[NumpadSubtract]" }) do
+	bind_stay("resize", key, "pane_resize_all", { mode = "shrink" })
+end
+
 for _, key in ipairs({ "h", "j", "k", "l" }) do
 	bind_stay("resize", "shift+" .. key, "pane_resize_smart", { direction = dirs[key], mode = "shrink" })
 end
@@ -296,23 +446,77 @@ bind_exit("session", "s", "client.sidebar.toggle")
 -- rex.bindings() cannot see client defaults, so they are listed by hand: refresh
 -- from [keybinds] in %LOCALAPPDATA%\Superlogical\Rex\default_config.ini after Rex updates.
 local keys_default_win32 = {
-	"ctrl+shift+p", "ctrl+shift+o", "ctrl+,", "f1", "f6", "ctrl+shift+,",
-	"ctrl+k", "ctrl+p", "ctrl+shift+f",
-	"ctrl+shift+t", "ctrl+tab", "ctrl+shift+]", "ctrl+shift+tab", "ctrl+shift+[",
-	"ctrl+shift+pageup", "ctrl+shift+pagedown",
-	"ctrl+shift+1", "ctrl+shift+2", "ctrl+shift+3", "ctrl+shift+4", "ctrl+shift+5",
-	"ctrl+shift+6", "ctrl+shift+7", "ctrl+shift+8", "ctrl+shift+9",
-	"ctrl+d", "ctrl+shift+d", "ctrl+alt+enter", "ctrl+alt+m", "ctrl+alt+shift+enter",
-	"ctrl+]", "ctrl+[", "ctrl+alt+shift+[", "ctrl+alt+shift+]",
-	"ctrl+alt+shift+up", "ctrl+alt+shift+left", "ctrl+alt+shift+down", "ctrl+alt+shift+right",
-	"ctrl+shift+enter", "ctrl+shift+w",
-	"ctrl+shift+c", "ctrl+c", "ctrl+shift+v", "ctrl+v", "shift+insert",
-	"ctrl+shift+k", "ctrl+shift+a",
-	"shift+pageup", "ctrl+pageup", "shift+pagedown", "ctrl+pagedown", "ctrl+home", "ctrl+end",
-	"ctrl+f", "f3", "shift+f3", "ctrl+shift+i", "ctrl+shift+g",
-	"ctrl+insert", "ctrl+shift+insert", "ctrl+shift+m",
-	"ctrl+n", "f11", "alt+enter",
-	"ctrl+/", "ctrl+.", "ctrl+shift+s", "ctrl+-", "ctrl+0", "ctrl+shift+n", "ctrl+alt+t",
+	"ctrl+shift+p",
+	"ctrl+shift+o",
+	"ctrl+,",
+	"f1",
+	"f6",
+	"ctrl+shift+,",
+	"ctrl+k",
+	"ctrl+p",
+	"ctrl+shift+f",
+	"ctrl+shift+t",
+	"ctrl+tab",
+	"ctrl+shift+]",
+	"ctrl+shift+tab",
+	"ctrl+shift+[",
+	"ctrl+shift+pageup",
+	"ctrl+shift+pagedown",
+	"ctrl+shift+1",
+	"ctrl+shift+2",
+	"ctrl+shift+3",
+	"ctrl+shift+4",
+	"ctrl+shift+5",
+	"ctrl+shift+6",
+	"ctrl+shift+7",
+	"ctrl+shift+8",
+	"ctrl+shift+9",
+	"ctrl+d",
+	"ctrl+shift+d",
+	"ctrl+alt+enter",
+	"ctrl+alt+m",
+	"ctrl+alt+shift+enter",
+	"ctrl+]",
+	"ctrl+[",
+	"ctrl+alt+shift+[",
+	"ctrl+alt+shift+]",
+	"ctrl+alt+shift+up",
+	"ctrl+alt+shift+left",
+	"ctrl+alt+shift+down",
+	"ctrl+alt+shift+right",
+	"ctrl+shift+enter",
+	"ctrl+shift+w",
+	"ctrl+shift+c",
+	"ctrl+c",
+	"ctrl+shift+v",
+	"ctrl+v",
+	"shift+insert",
+	"ctrl+shift+k",
+	"ctrl+shift+a",
+	"shift+pageup",
+	"ctrl+pageup",
+	"shift+pagedown",
+	"ctrl+pagedown",
+	"ctrl+home",
+	"ctrl+end",
+	"ctrl+f",
+	"f3",
+	"shift+f3",
+	"ctrl+shift+i",
+	"ctrl+shift+g",
+	"ctrl+insert",
+	"ctrl+shift+insert",
+	"ctrl+shift+m",
+	"ctrl+n",
+	"f11",
+	"alt+enter",
+	"ctrl+/",
+	"ctrl+.",
+	"ctrl+shift+s",
+	"ctrl+-",
+	"ctrl+0",
+	"ctrl+shift+n",
+	"ctrl+alt+t",
 }
 
 -- Locked = zellij passthrough: every key Rex would handle is re-sent to the pane as-is.
@@ -331,5 +535,5 @@ end
 assert(#keys_locked_passthrough > 0, "locked passthrough list is empty")
 assert(not key_seen[mode_key.locked], "ctrl+g must stay out of the passthrough")
 for _, key in ipairs(keys_locked_passthrough) do
-	rex.bind("locked/" .. key, "pane.send_key", { key = key })
+	rex.bind("locked/" .. key, "pane.send_key", { key = keys_send[key] or key })
 end
