@@ -1,19 +1,21 @@
-# Global Agent Instructions
+# General guideliness
 
-## Code style
+- Never use mut git commands like commit, stash, pop, pull, pop, ... Only use git commands that are _read-like_ to check diffs of commits, what has changed in a branch... I want to handle myself the git operations
 
-### Assertions
+# Code style
+
+## Assertions
 
 - Assert function arguments and return values, pre/postconditions and invariants when needed and when makes sense. A function should not operate blindly on data it has not checked.
 - On occasion, you may use a blatantly true assertion instead of a comment as stronger documentation where the assertion condition is critical and surprising.
 - Use single-line if to assert an implication: `if (a) assert(b)`.
 
-### Naming conventions
+## Naming conventions
 
 - Follow most significant information first approach. For example, `latency_ms_max` rather than `max_latency_ms`
 - When a single function calls out to a helper function or callback, prefix the name of the helper function with the name of the calling function to show the call history. For example, `read_sector()` and `read_sector_callback()`.
 
-### Literate programming style
+## Literate programming style
 
 Follow a **literate programming style** when writing or modifying code:
 
@@ -28,7 +30,7 @@ Examples of what to capture at the high level:
 - What invariant or rule it enforces
 - What would go wrong if this step were skipped
 
-## Writing Style
+# Writing Style
 
 - Never use em dashes (--) or en dashes. Use commas or parentheses instead to join clauses.
 - If a dash is truly needed (e.g., in a compound word or range), use the standard hyphen/minus sign (-), not typographic dashes.
