@@ -22,11 +22,19 @@ const GIT_READ_ONLY = new Set([
 // Interpreters and package/nix tools may only be asked for their version.
 const VERSION_ONLY = new Set(["node", "python3", "python", "nix"]);
 
+// Network access in plan mode must go through the web tools (auditable, cached, SSRF-protected),
+// never through bash. Flagged separately so the caller can point the agent to those tools.
+const NETWORK_COMMANDS = new Set([
+	"curl", "wget", "http", "https", "httpie", "xh", "lynx", "w3m", "links", "elinks", "aria2c", "nc", "ncat", "telnet",
+]);
+
 const DENY_WORDS = /\b(insert\s+into|update\s+\w+\s+set|delete\s+from|drop\s+(table|database|schema)|alter\s+table|truncate|create\s+(table|database))\b/i;
 
 export interface SafeBashResult {
 	ok: boolean;
 	reason?: string;
+	// True when the block is caused by a network command, so the caller can suggest the web tools.
+	network?: boolean;
 }
 
 /** Replace quoted contents with "Q" (same length) so operator scans ignore them. */
@@ -91,6 +99,7 @@ export function isSafeBash(command: string): SafeBashResult {
 		if (words.length === 0) continue;
 		const cmd = words[0].replace(/^.*\//, "");
 		const rest = words.slice(1);
+		if (NETWORK_COMMANDS.has(cmd)) return { ok: false, reason: `network command: ${cmd}`, network: true };
 
 		if (cmd === "git") {
 			const sub = rest.find((w) => !w.startsWith("-"));

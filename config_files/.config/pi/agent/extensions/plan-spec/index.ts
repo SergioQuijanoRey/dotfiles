@@ -20,6 +20,7 @@ import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isSafeBash } from "./safe-bash.ts";
 import { type Section, sectionsCheck, sectionsNamesInline, sectionsNormalize, sectionsRender } from "./sections.ts";
+import { webToolsRender, webToolsSelect } from "./web-tools.ts";
 
 const EXT_DIR = path.dirname(new URL(import.meta.url).pathname);
 const CONFIG_PATH = path.join(os.homedir(), ".pi", "agent", "plan-spec.json");
@@ -129,12 +130,16 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 		return path.resolve(cwd, cfg.plansDir);
 	}
 
+	/** pi-web-access tools (registered, not just active), used for the allowlist and planner hints. */
+	function webToolsNames(): string[] {
+		return webToolsSelect(pi.getAllTools() as any[]);
+	}
+
 	/** Tools allowed while planning. Anything else is dropped, whatever other extensions registered. */
 	function planningTools(cfg: Config): string[] {
 		const all = pi.getAllTools().map((t: any) => t.name as string);
 		const base = ["read", "grep", "find", "ls", "bash", "submit_plan", ASK_TOOL, ...cfg.extraReadOnlyTools];
-		const web = all.filter((n) => /^(web_|fetch|search|get_search)/.test(n));
-		return [...new Set([...base, ...web])].filter((n) => all.includes(n));
+		return [...new Set([...base, ...webToolsNames()])].filter((n) => all.includes(n));
 	}
 
 	async function applyModel(ctx: ExtensionContext, spec: string, thinking: string): Promise<void> {
@@ -264,6 +269,13 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 		}
 		if (event.toolName === "bash") {
 			const verdict = isSafeBash(String(event.input?.command ?? ""));
+			if (!verdict.ok && verdict.network) {
+				// Point to the web tools so the planner researches instead of giving up or asking the user.
+				return {
+					block: true,
+					reason: `Plan mode: bash command blocked (${verdict.reason}). Do not use bash for internet access. ${webToolsRender(webToolsNames())}\nCommand: ${event.input?.command}`,
+				};
+			}
 			if (!verdict.ok) {
 				return {
 					block: true,
@@ -277,10 +289,15 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 		if (!planning || event.messageType !== "user") return;
 		const cfg = loadConfig();
 		const sections = sectionsRender(cfg.requiredSections);
+		const content = readPrompt("planning.md")
+			.replace("{{required_sections}}", sections)
+			.replace("{{web_tools}}", webToolsRender(webToolsNames()));
+		// A placeholder typo would otherwise reach the model silently.
+		assert(!content.includes("{{"), "plan-spec: unreplaced placeholder in planning.md");
 		return {
 			message: {
 				customType: CONTEXT_TYPE,
-				content: readPrompt("planning.md").replace("{{required_sections}}", sections),
+				content,
 				display: false,
 			},
 		};
