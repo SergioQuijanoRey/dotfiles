@@ -24,6 +24,10 @@
     {
       "name": "Assumptions",
       "description": "defaults chosen on the user's behalf and their impact."
+    },
+    {
+      "name": "User Assumptions",
+      "description": "assumptions that we ask the user so they took final decision"
     }
   ],
   "plansDir": ".pi/plans",

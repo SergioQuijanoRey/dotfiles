@@ -10,12 +10,13 @@
  * it drives the planning prompt, the submit_plan schema and the submit_plan validation.
  */
 
+import assert from "node:assert";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CustomEditor, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import { Markdown, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isSafeBash } from "./safe-bash.ts";
 import { type Section, sectionsCheck, sectionsNamesInline, sectionsNormalize, sectionsRender } from "./sections.ts";
@@ -25,6 +26,8 @@ const CONFIG_PATH = path.join(os.homedir(), ".pi", "agent", "plan-spec.json");
 const STATUS_KEY = "plan-spec";
 const CONTEXT_TYPE = "plan-spec-context";
 const ENTRY_TYPE = "plan-spec";
+// Distinct from ENTRY_TYPE so session_start state restore never picks up a view entry.
+const VIEW_TYPE = "plan-spec-view";
 // Tool shipped by npm:@juicesharp/rpiv-ask-user-question (installed via `pi install`).
 const ASK_TOOL = "ask_user_question";
 
@@ -108,10 +111,16 @@ interface SavedState {
 	thinking?: string;
 }
 
+// Snapshot of a submitted plan: renders without file I/O and survives the file being moved or deleted.
+interface PlanView {
+	path: string;
+	markdown: string;
+}
+
 export default function planSpecExtension(pi: ExtensionAPI): void {
 	let planning = false;
 	let saved: SavedState | undefined;
-	let specSubmitted: string | undefined;
+	let specSubmitted: { path: string; markdown: string } | undefined;
 	let cwd = process.cwd();
 
 	// ---------------------------------------------------------------- helpers
@@ -220,15 +229,29 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 			// Never overwrite: two plans inside the same second get a suffix.
 			for (let n = 1; fs.existsSync(file); n++) file = path.join(dir, `plan_spec_${timestamp()}_${n}.md`);
 			const tmp = `${file}.tmp`;
-			fs.writeFileSync(tmp, md.endsWith("\n") ? md : `${md}\n`);
+			const text = md.endsWith("\n") ? md : `${md}\n`;
+			fs.writeFileSync(tmp, text);
 			fs.renameSync(tmp, file);
-			specSubmitted = file;
+			specSubmitted = { path: file, markdown: text };
 			return {
 				content: [{ type: "text", text: `Plan saved to ${file}. Stop now and wait for the user's decision.` }],
 				details: { path: file },
 				terminate: true,
 			};
 		},
+	});
+
+	// Plan card in the transcript: always fully expanded because reviewing the whole plan is its purpose.
+	// Malformed entries degrade to a dim notice so they never break transcript rendering.
+	pi.registerEntryRenderer<PlanView>(VIEW_TYPE, (entry: any, _opts: any, theme: any) => {
+		const data = entry.data as Partial<PlanView> | undefined;
+		if (!data || typeof data.markdown !== "string" || data.markdown === "") {
+			return new Text(theme.fg("dim", "plan-spec: plan content unavailable"), 0, 0);
+		}
+		const box = new Box(1, 1, (t: string) => theme.bg("customMessageBg", t));
+		box.addChild(new Text(theme.fg("accent", theme.bold(`Plan spec: ${data.path}`)), 0, 0));
+		box.addChild(new Markdown(data.markdown, 0, 0, getMarkdownTheme()));
+		return box;
 	});
 
 	// ---------------------------------------------------------------- guards and context
@@ -271,54 +294,33 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 
 	// ---------------------------------------------------------------- plan review and decision
 
-	async function showSpec(ctx: ExtensionContext, file: string): Promise<void> {
-		const text = fs.readFileSync(file, "utf8");
-		await ctx.ui.custom<void>((tui: any, theme: any, _kb: any, done: () => void) => {
-			const md = new Markdown(text, 1, 1, getMarkdownTheme());
-			let top = 0;
-			return {
-				render(width: number): string[] {
-					const lines = md.render(width);
-					const rows = Math.max(8, (tui.terminal?.rows ?? 30) - 4);
-					top = Math.max(0, Math.min(top, Math.max(0, lines.length - rows)));
-					const header = theme.fg("accent", truncateToWidth(` ${file}`, width));
-					const footer = theme.fg("dim", " up/down/pgup/pgdn scroll, enter or esc to continue");
-					return [header, ...lines.slice(top, top + rows), footer];
-				},
-				handleInput(data: string): void {
-					if (matchesKey(data, "enter") || matchesKey(data, "escape") || data === "q") return done();
-					if (matchesKey(data, "up") || data === "k") top -= 1;
-					else if (matchesKey(data, "down") || data === "j") top += 1;
-					else if (matchesKey(data, "pageUp")) top -= 15;
-					else if (matchesKey(data, "pageDown") || data === " ") top += 15;
-					tui.requestRender?.();
-				},
-				invalidate() {
-					md.invalidate?.();
-				},
-			};
-		});
-	}
-
 	pi.on("agent_settled", async (_event: any, ctx: ExtensionContext) => {
 		if (!planning || !specSubmitted) return;
-		const file = specSubmitted;
+		const { path: file, markdown } = specSubmitted;
 		specSubmitted = undefined;
+		// Appended before the hasUI check: durable record of every submitted plan, shown on /resume.
+		pi.appendEntry<PlanView>(VIEW_TYPE, { path: file, markdown });
 		if (!ctx.hasUI) return void console.log(`plan-spec: saved ${file}`);
 
-		await showSpec(ctx, file);
 		const cfg = loadConfig();
 		const FRESH = `1. Implement in a FRESH context with ${cfg.implementationModel} (recommended)`;
 		const SAME = `2. Implement in this SAME context (stays on ${cfg.planningModel}: keeps the prompt cache; switching model would re-read all context uncached, slower and costlier)`;
 		const COMPACT = `3. COMPACT context, then implement with ${cfg.implementationModel} (compaction runs on ${cfg.planningModel}, then the model switches on the small summary, so the cache loss is cheap)`;
-		const STOP = "4. Stop: I will review the spec manually and run /plan execute later";
-		const choice = await ctx.ui.select(`Plan saved: ${file}\nWhat next?`, [FRESH, SAME, COMPACT, STOP]);
-		const flag = choice === FRESH ? "--fresh" : choice === SAME ? "--same" : choice === COMPACT ? "--compact" : undefined;
-		if (!flag) {
+		const REVISE = "4. Keep planning: stay in plan mode and type feedback to revise the spec (Esc)";
+		const STOP = "5. Stop: I will review the spec manually and run /plan execute later";
+		const choice = await ctx.ui.select(`Plan saved: ${file}\nScroll up to review the plan above. What next?`, [FRESH, SAME, COMPACT, REVISE, STOP]);
+		if (choice === STOP) {
 			await leavePlanning(ctx, { restoreModel: true });
 			ctx.ui.notify(`Spec kept at ${file}. Run: /plan execute @${file}`, "info");
 			return;
 		}
+		// Esc maps to "keep planning" so dismissing the menu never loses plan mode by accident.
+		if (choice === REVISE || choice === undefined) {
+			ctx.ui.notify("Still in plan mode. Type your feedback; the agent will revise and call submit_plan again.", "info");
+			return;
+		}
+		const flag = choice === FRESH ? "--fresh" : choice === SAME ? "--same" : choice === COMPACT ? "--compact" : undefined;
+		assert(flag !== undefined, "plan-spec: unexpected menu choice");
 		// newSession/compact need a command context, so dispatch through the command.
 		pi.sendUserMessage(`/plan execute @${file} ${flag}`, { expandPromptTemplates: true });
 	});
