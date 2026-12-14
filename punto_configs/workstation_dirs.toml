@@ -83,3 +83,20 @@ ignore_paths = [
     "remote-settings.json",
     "mcp-needs-auth-cache.json",
 ]
+
+[Rex]
+repo_path = "./config_files/.config/rex"
+system_path = "../../mnt/c/Users/sergio.q.quijano/AppData/Roaming/rex/"
+sync_type = "dir"
+
+[Pi]
+repo_path = "./config_files/.config/pi"
+system_path = ".pi/"
+sync_type = "dir"
+ignore_paths = [
+    "agent/auth.json",
+    "agent/mut.json",
+    "agent/sessions/",
+    "agent/pi-web-access/",
+    "agent/trust.json"
+]
