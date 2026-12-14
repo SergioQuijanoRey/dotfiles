@@ -87,10 +87,11 @@ function expandHome(p: string): string {
 	return p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p;
 }
 
+// Minute precision is enough for humans scanning the plans dir; same-minute collisions get a numeric suffix in submit_plan.
 function timestamp(): string {
 	const d = new Date();
 	const p = (n: number) => String(n).padStart(2, "0");
-	return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+	return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
 }
 
 function ansiFg(hex: string): (s: string) => string {
@@ -231,7 +232,7 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 			const dir = plansDirAbs(cfg);
 			fs.mkdirSync(dir, { recursive: true });
 			let file = path.join(dir, `plan_spec_${timestamp()}.md`);
-			// Never overwrite: two plans inside the same second get a suffix.
+			// Never overwrite: two plans inside the same minute get a suffix.
 			for (let n = 1; fs.existsSync(file); n++) file = path.join(dir, `plan_spec_${timestamp()}_${n}.md`);
 			const tmp = `${file}.tmp`;
 			const text = md.endsWith("\n") ? md : `${md}\n`;
