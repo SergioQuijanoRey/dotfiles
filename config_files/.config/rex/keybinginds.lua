@@ -1,6 +1,6 @@
 -- Zellij-style modal keybindings for Rex.
 -- Rex defaults stay untouched. Rex rule: newest binding wins and the config
--- file outranks client defaults, so no rex.unbind is needed. We replace
+-- file outranks client defaults, so rex.unbind is only used for ctrl+n (see TODO.md). We replace
 -- ctrl+p (pane.go_to) and ctrl+g (client.favorite.goto) on purpose (see TODO.md).
 
 -- Modes. Exclusive so unbound keys are swallowed mid-mode (zellij behaviour)
@@ -370,6 +370,10 @@ bind_global("alt+=", "pane_resize_all", { mode = "grow" })
 bind_global("alt+[NumpadAdd]", "pane_resize_all", { mode = "grow" }, "alt++")
 bind_global("alt+-", "pane_resize_all", { mode = "shrink" })
 bind_global("alt+[NumpadSubtract]", "pane_resize_all", { mode = "shrink" }, "alt+-")
+
+-- ctrl+n is the Windows default for window_new and is too easy to hit by accident.
+-- Unbinding (instead of rebinding) lets the key reach the terminal (shell history, nvim completion).
+rex.unbind("ctrl+n")
 
 -- Locked: only ctrl+g exits; escape goes to the app (nvim) instead of leaving.
 rex.bind("locked/ctrl+g", "client.mode.exit_all")
