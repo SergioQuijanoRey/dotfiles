@@ -17,7 +17,7 @@ const WEB_NAME_FALLBACK = /^(web_|fetch|search|get_search|source_check)/;
 
 export interface ToolInfo {
 	name: string;
-	sourceInfo?: { source?: string };
+	sourceInfo?: { source?: string; path?: string };
 }
 
 /** Names of the pi-web-access tools in `all`, de-duplicated, in input order. */

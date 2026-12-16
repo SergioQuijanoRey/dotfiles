@@ -20,6 +20,17 @@ import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isSafeBash } from "./safe-bash.ts";
 import { type Section, sectionsCheck, sectionsNamesInline, sectionsNormalize, sectionsRender } from "./sections.ts";
+import {
+	type CeilingHandle,
+	type RegisterFn,
+	SUBAGENTS_DEFAULT,
+	type SubagentsConfig,
+	subagentsCallCheck,
+	subagentsCeilingModuleLoad,
+	subagentsConfigNormalize,
+	subagentsRender,
+	subagentsToolsSelect,
+} from "./subagents.ts";
 import { webToolsRender, webToolsSelect } from "./web-tools.ts";
 
 const EXT_DIR = path.dirname(new URL(import.meta.url).pathname);
@@ -41,6 +52,7 @@ interface Config {
 	requiredSections: Section[];
 	plansDir: string;
 	accentColor: string;
+	subagents: SubagentsConfig;
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -61,6 +73,7 @@ const DEFAULT_CONFIG: Config = {
 	],
 	plansDir: ".pi/plans",
 	accentColor: "#a855f7",
+	subagents: SUBAGENTS_DEFAULT,
 };
 
 /** Config is re-read on every use so edits apply without /reload. Creates defaults on first run. */
@@ -73,6 +86,8 @@ function loadConfig(): Config {
 		const merged = { ...DEFAULT_CONFIG, ...JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8")) };
 		// A broken section list must never disable validation or produce an empty prompt list.
 		merged.requiredSections = sectionsNormalize(merged.requiredSections) ?? DEFAULT_CONFIG.requiredSections;
+		// Field-level merge: a partial or broken subagents block keeps the defaults for the rest.
+		merged.subagents = subagentsConfigNormalize(merged.subagents);
 		return merged;
 	} catch {
 		return { ...DEFAULT_CONFIG };
@@ -124,6 +139,13 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 	let saved: SavedState | undefined;
 	let specSubmitted: { path: string; markdown: string } | undefined;
 	let cwd = process.cwd();
+	// pi-subagents capability ceiling registered while planning; undefined means subagents are unavailable.
+	let ceiling: CeilingHandle | undefined;
+	let ceilingRegister: RegisterFn | undefined;
+	// Why subagents are unavailable, surfaced in the planning prompt and in block messages.
+	let subagentsWhy = "not initialized";
+	// One warning per plan-mode entry, so a missing package does not nag every turn.
+	let subagentsWarned = false;
 
 	// ---------------------------------------------------------------- helpers
 
@@ -136,11 +158,60 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 		return webToolsSelect(pi.getAllTools() as any[]);
 	}
 
-	/** Tools allowed while planning. Anything else is dropped, whatever other extensions registered. */
-	function planningTools(cfg: Config): string[] {
+	/**
+	 * Tools activated when entering planning. Anything else is dropped, whatever other extensions registered.
+	 * Subagents enter only through the loader (keeps the big `subagent` schema out until needed), plus
+	 * `subagent_launch`: pi-subagents offers workflow children to tool_call handlers only when it is active,
+	 * and it is deferred, so the model never sees it.
+	 */
+	function planningToolsActive(cfg: Config): string[] {
 		const all = pi.getAllTools().map((t: any) => t.name as string);
 		const base = ["read", "grep", "find", "ls", "bash", "submit_plan", ASK_TOOL, ...cfg.extraReadOnlyTools];
-		return [...new Set([...base, ...webToolsNames()])].filter((n) => all.includes(n));
+		const sub = ceiling ? [all.includes("subagents_enable") ? "subagents_enable" : "subagent", "subagent_launch"] : [];
+		return [...new Set([...base, ...webToolsNames(), ...sub])].filter((n) => all.includes(n));
+	}
+
+	/** Tools the guard lets through: the active set plus pi-subagents tools the loader may activate later. */
+	function planningToolsAllowed(cfg: Config): string[] {
+		const sub = ceiling ? subagentsToolsSelect(pi.getAllTools() as any[]) : [];
+		return [...new Set([...planningToolsActive(cfg), ...sub])];
+	}
+
+	function subagentsCeilingDispose(): void {
+		ceiling?.dispose();
+		ceiling = undefined;
+	}
+
+	/**
+	 * Registers (or live-updates) the read-only capability ceiling for this session. Must run before any
+	 * subagent tool is reachable. Any failure fails closed: no ceiling means no subagent tools.
+	 */
+	async function subagentsCeilingApply(ctx: ExtensionContext, cfg: Config): Promise<void> {
+		if (!cfg.subagents.enabled) {
+			subagentsCeilingDispose();
+			subagentsWhy = "disabled in plan-spec.json";
+			return;
+		}
+		// denyExtensions stays false: researcher needs pi-web-access tools; the tool allowlist keeps children read-only.
+		const policy = { allowedAgents: cfg.subagents.allowedAgents, allowedTools: cfg.subagents.allowedTools, denyExtensions: false };
+		const failClosed = (why: string) => {
+			subagentsCeilingDispose();
+			subagentsWhy = why;
+			if (!subagentsWarned) ctx.ui.notify(`plan-spec: subagents disabled in plan mode: ${why}`, "warning");
+			subagentsWarned = true;
+		};
+		try {
+			if (ceiling) return void ceiling.update(policy);
+			if (!ceilingRegister) {
+				const loaded = await subagentsCeilingModuleLoad(pi.getAllTools() as any[]);
+				if ("error" in loaded) return failClosed(loaded.error);
+				ceilingRegister = loaded.register;
+			}
+			ceiling = ceilingRegister({ sessionId: ctx.sessionManager.getSessionId(), source: "plan-spec", ceiling: policy });
+			assert(ceiling && typeof ceiling.dispose === "function", "plan-spec: invalid capability ceiling handle");
+		} catch (e) {
+			failClosed(e instanceof Error ? e.message : String(e));
+		}
 	}
 
 	async function applyModel(ctx: ExtensionContext, spec: string, thinking: string): Promise<void> {
@@ -185,14 +256,18 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 				thinking: pi.getThinkingLevel(),
 			};
 			planning = true;
+			subagentsWarned = false;
 			await applyModel(ctx, cfg.planningModel, cfg.planningThinking);
 		}
-		pi.setActiveTools(planningTools(cfg));
+		await subagentsCeilingApply(ctx, cfg);
+		pi.setActiveTools(planningToolsActive(cfg));
 		applyPlanningUi(ctx, cfg);
 		persist();
 	}
 
 	async function leavePlanning(ctx: ExtensionContext, opts: { restoreModel: boolean }): Promise<void> {
+		// Already-launched async children keep their retained ceiling snapshot.
+		subagentsCeilingDispose();
 		if (planning && saved) {
 			pi.setActiveTools(saved.tools);
 			if (opts.restoreModel && saved.model) await applyModel(ctx, saved.model, saved.thinking ?? "medium");
@@ -265,8 +340,16 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event: any) => {
 		if (!planning) return;
 		const cfg = loadConfig();
-		if (!planningTools(cfg).includes(event.toolName)) {
+		if (!planningToolsAllowed(cfg).includes(event.toolName)) {
+			// pi-subagents re-adds subagents_enable every turn, so explain why it is refused.
+			if (!ceiling && subagentsToolsSelect(pi.getAllTools() as any[]).includes(event.toolName)) {
+				return { block: true, reason: `Plan mode: subagents unavailable (${subagentsWhy}).` };
+			}
 			return { block: true, reason: `Plan mode is read-only: tool "${event.toolName}" is not allowed.` };
+		}
+		if (event.toolName === "subagent" || event.toolName === "subagent_launch") {
+			const verdict = subagentsCallCheck(event.toolName, event.input, cfg.subagents);
+			if (!verdict.ok) return { block: true, reason: verdict.reason };
 		}
 		if (event.toolName === "bash") {
 			const verdict = isSafeBash(String(event.input?.command ?? ""));
@@ -286,13 +369,19 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("before_agent_start", async (event: any) => {
+	pi.on("before_agent_start", async (event: any, ctx: ExtensionContext) => {
 		if (!planning || event.messageType !== "user") return;
 		const cfg = loadConfig();
+		// Applies plan-spec.json edits to the ceiling live; a no-op update on success.
+		await subagentsCeilingApply(ctx, cfg);
 		const sections = sectionsRender(cfg.requiredSections);
 		const content = readPrompt("planning.md")
 			.replace("{{required_sections}}", sections)
-			.replace("{{web_tools}}", webToolsRender(webToolsNames()));
+			.replace("{{web_tools}}", webToolsRender(webToolsNames()))
+			.replace(
+				"{{subagents}}",
+				subagentsRender(ceiling ? { available: true, cfg: cfg.subagents } : { available: false, why: subagentsWhy }),
+			);
 		// A placeholder typo would otherwise reach the model silently.
 		assert(!content.includes("{{"), "plan-spec: unreplaced placeholder in planning.md");
 		return {
@@ -441,9 +530,19 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 		if (entry?.data?.planning) {
 			planning = true;
 			saved = entry.data.saved;
+			subagentsWarned = false;
 			const cfg = loadConfig();
-			pi.setActiveTools(planningTools(cfg));
+			await subagentsCeilingApply(ctx, cfg);
+			pi.setActiveTools(planningToolsActive(cfg));
 			applyPlanningUi(ctx, cfg);
+		} else {
+			subagentsCeilingDispose();
 		}
+	});
+
+	// The ceiling registry lives on globalThis and outlives this extension instance, so a registration
+	// left behind would keep restricting the old session id after reloads or session switches.
+	pi.on("session_shutdown", async () => {
+		subagentsCeilingDispose();
 	});
 }
