@@ -6,11 +6,12 @@
     "npm:catppuccin-pi",
     "npm:pi-web-access",
     "npm:@juicesharp/rpiv-ask-user-question",
-    "npm:pi-subagents"
+    "npm:pi-subagents",
+    "npm:@earendil-works/pi-voice"
   ],
   "theme": "catppuccin-frappe",
   "extensionChangelogVersions": {
-    "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.48.0",
+    "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.49.0",
     "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.90.0"
   }
 }

@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "backend": { "type": "transcribe-cpp" },
+  "shortcut": "ctrl+space",
+  "preferredLanguages": ["es", "en"],
+  "transcriptionLanguage": "auto",
+  "chineseOutput": "simplified",
+  "microphone": { "type": "system-default" },
+  "voiceActivityDetection": true,
+  "longformChunking": true,
+  "transcribeFileExposure": "deferred",
+  "model": {
+    "source": "catalog",
+    "id": "parakeet-ultra",
+    "path": "/home/sergio/.cache/huggingface/hub/models--handy-computer--parakeet-ultra-gguf/snapshots/39eeb55181f0d354fd934f06e92fd8d5037fed8e/parakeet-ultra-Q8_0.gguf"
+  }
+}
