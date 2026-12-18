@@ -1,6 +1,6 @@
 {
   "planningModel": "anthropic/claude-opus-5-5",
-  "planningThinking": "high",
+  "planningThinking": "medium",
   "implementationModel": "anthropic/claude-sonnet-5-5",
   "implementationThinking": "medium",
   "extraReadOnlyTools": [],
