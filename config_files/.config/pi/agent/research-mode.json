@@ -1,0 +1,30 @@
+{
+  "researchModel": "anthropic/claude-opus-5-5",
+  "researchThinking": "high",
+  "reportsDir": ".pi/reports",
+  "accentColor": "#f97316",
+  "extraReadOnlyTools": [],
+  "subagents": {
+    "enabled": true,
+    "allowedAgents": [
+      "researcher",
+      "scout",
+      "evidence-auditor"
+    ],
+    "allowedTools": [
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "web_search",
+      "fetch_content",
+      "get_search_content",
+      "source_check",
+      "contact_supervisor",
+      "watchdog_diff"
+    ],
+    "allowedWorkflows": [
+      "parallel"
+    ]
+  }
+}

@@ -6,6 +6,9 @@
  * impossible to turn into accidental writes, and hand a self-contained spec to the
  * implementation agent (often a different model with a fresh context).
  *
+ * Each submitted spec is paired with a prompt_<timestamp>.md holding the user's raw prompts and
+ * ask_user_question answers of the planning session (captured from events, zero model tokens).
+ *
  * plan-spec.json `requiredSections` defines the spec contract (names, descriptions, order):
  * it drives the planning prompt, the submit_plan schema and the submit_plan validation.
  */
@@ -18,7 +21,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { CustomEditor, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Box, Markdown, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { isSafeBash } from "./safe-bash.ts";
+import { isSafeBash } from "../_shared/safe-bash.ts";
+import { type PlanTranscript, faqFromQuestionnaire, transcriptNormalize, transcriptRender } from "./transcript.ts";
 import { type Section, sectionsCheck, sectionsNamesInline, sectionsNormalize, sectionsRender } from "./sections.ts";
 import {
 	type CeilingHandle,
@@ -30,8 +34,9 @@ import {
 	subagentsConfigNormalize,
 	subagentsRender,
 	subagentsToolsSelect,
-} from "./subagents.ts";
-import { webToolsRender, webToolsSelect } from "./web-tools.ts";
+} from "../_shared/subagents.ts";
+import { ansiFg, expandHome, timestamp } from "../_shared/mode-utils.ts";
+import { webToolsRender, webToolsSelect } from "../_shared/web-tools.ts";
 
 const EXT_DIR = path.dirname(new URL(import.meta.url).pathname);
 const CONFIG_PATH = path.join(os.homedir(), ".pi", "agent", "plan-spec.json");
@@ -98,26 +103,9 @@ function readPrompt(name: string): string {
 	return fs.readFileSync(path.join(EXT_DIR, "prompts", name), "utf8");
 }
 
-function expandHome(p: string): string {
-	return p.startsWith("~") ? path.join(os.homedir(), p.slice(1)) : p;
-}
-
-// Minute precision is enough for humans scanning the plans dir; same-minute collisions get a numeric suffix in submit_plan.
-function timestamp(): string {
-	const d = new Date();
-	const p = (n: number) => String(n).padStart(2, "0");
-	return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}`;
-}
-
-function ansiFg(hex: string): (s: string) => string {
-	const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex);
-	if (!m) return (s) => s;
-	const [r, g, b] = [m[1], m[2], m[3]].map((h) => Number.parseInt(h, 16));
-	return (s) => `\x1b[38;2;${r};${g};${b}m${s}\x1b[39m`;
-}
-
 function latestSpec(plansDir: string): string | undefined {
 	if (!fs.existsSync(plansDir)) return undefined;
+	// The prefix matters: it keeps the sibling prompt_*.md files from ever being picked as a spec.
 	const files = fs.readdirSync(plansDir).filter((f) => /^plan_spec_.*\.md$/.test(f)).sort();
 	return files.length ? path.join(plansDir, files[files.length - 1]) : undefined;
 }
@@ -139,6 +127,9 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 	let saved: SavedState | undefined;
 	let specSubmitted: { path: string; markdown: string } | undefined;
 	let cwd = process.cwd();
+	// Raw user prompts and ask_user_question answers of the current planning session, written
+	// next to every submitted spec so the user can see what was asked. Captured from events, zero model tokens.
+	let transcript: PlanTranscript = { prompts: [], faq: [] };
 	// pi-subagents capability ceiling registered while planning; undefined means subagents are unavailable.
 	let ceiling: CeilingHandle | undefined;
 	let ceilingRegister: RegisterFn | undefined;
@@ -243,8 +234,14 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 		ctx.ui.setEditorComponent(undefined);
 	}
 
+// Mode flag on globalThis: both extensions are separate instances, and tool names (submit_*) are active outside the modes too.
+	function modeFlagSet(on: boolean): void {
+		const g = globalThis as any;
+		g.__piModeActive = { ...g.__piModeActive, plan: on };
+	}
+
 	function persist(): void {
-		pi.appendEntry(ENTRY_TYPE, { planning, saved });
+		pi.appendEntry(ENTRY_TYPE, { planning, saved, transcript });
 	}
 
 	async function enterPlanning(ctx: ExtensionContext): Promise<void> {
@@ -256,6 +253,8 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 				thinking: pi.getThinkingLevel(),
 			};
 			planning = true;
+			transcript = { prompts: [], faq: [] };
+			modeFlagSet(true);
 			subagentsWarned = false;
 			await applyModel(ctx, cfg.planningModel, cfg.planningThinking);
 		}
@@ -273,6 +272,8 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 			if (opts.restoreModel && saved.model) await applyModel(ctx, saved.model, saved.thinking ?? "medium");
 		}
 		planning = false;
+		transcript = { prompts: [], faq: [] };
+		modeFlagSet(false);
 		saved = undefined;
 		clearUi(ctx);
 		persist();
@@ -306,17 +307,35 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 
 			const dir = plansDirAbs(cfg);
 			fs.mkdirSync(dir, { recursive: true });
-			let file = path.join(dir, `plan_spec_${timestamp()}.md`);
-			// Never overwrite: two plans inside the same minute get a suffix.
-			for (let n = 1; fs.existsSync(file); n++) file = path.join(dir, `plan_spec_${timestamp()}_${n}.md`);
+			const stamp = timestamp();
+			let suffix = "";
+			// Never overwrite: same-minute plans get a numeric suffix, and the pair always shares it.
+			for (let n = 1; fs.existsSync(path.join(dir, `plan_spec_${stamp}${suffix}.md`)) || fs.existsSync(path.join(dir, `prompt_${stamp}${suffix}.md`)); n++) suffix = `_${n}`;
+			const file = path.join(dir, `plan_spec_${stamp}${suffix}.md`);
+			const promptFile = path.join(dir, `prompt_${stamp}${suffix}.md`);
 			const tmp = `${file}.tmp`;
 			const text = md.endsWith("\n") ? md : `${md}\n`;
 			fs.writeFileSync(tmp, text);
 			fs.renameSync(tmp, file);
 			specSubmitted = { path: file, markdown: text };
+
+			// Best-effort: the plan is already saved and is the important artifact.
+			let saveNote = "";
+			let promptPath: string | undefined;
+			try {
+				const body = transcriptRender(transcript);
+				if (body !== undefined) {
+					fs.writeFileSync(`${promptFile}.tmp`, body);
+					fs.renameSync(`${promptFile}.tmp`, promptFile);
+					promptPath = promptFile;
+					saveNote = ` (prompts: ${promptFile})`;
+				}
+			} catch (e) {
+				saveNote = ` (prompt file not saved: ${e instanceof Error ? e.message : String(e)})`;
+			}
 			return {
-				content: [{ type: "text", text: `Plan saved to ${file}. Stop now and wait for the user's decision.` }],
-				details: { path: file },
+				content: [{ type: "text", text: `Plan saved to ${file}${saveNote}. Stop now and wait for the user's decision.` }],
+				details: { path: file, promptPath },
 				terminate: true,
 			};
 		},
@@ -335,6 +354,25 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 		return box;
 	});
 
+	// ---------------------------------------------------------------- transcript capture
+
+	// `input` fires before skill/template expansion and before steer/followUp queueing, so it sees the raw text of every user prompt.
+	pi.on("input", async (event: any) => {
+		if (!planning) return;
+		const text = typeof event.text === "string" ? event.text : "";
+		if (text.trim() === "") return;
+		transcript.prompts.push(text);
+		persist();
+	});
+
+	pi.on("tool_result", async (event: any) => {
+		if (!planning || event.toolName !== ASK_TOOL || event.isError || event.parentToolCallId) return;
+		const entries = faqFromQuestionnaire(event.details);
+		if (entries.length === 0) return;
+		transcript.faq.push(...entries);
+		persist();
+	});
+
 	// ---------------------------------------------------------------- guards and context
 
 	pi.on("tool_call", async (event: any) => {
@@ -348,7 +386,7 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 			return { block: true, reason: `Plan mode is read-only: tool "${event.toolName}" is not allowed.` };
 		}
 		if (event.toolName === "subagent" || event.toolName === "subagent_launch") {
-			const verdict = subagentsCallCheck(event.toolName, event.input, cfg.subagents);
+			const verdict = subagentsCallCheck(event.toolName, event.input, cfg.subagents, { modeLabel: "Plan mode" });
 			if (!verdict.ok) return { block: true, reason: verdict.reason };
 		}
 		if (event.toolName === "bash") {
@@ -513,6 +551,10 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 				}
 			}
 
+			// Two modes swapping tools, editor and ceiling at once would corrupt each other's saved state.
+			if ((globalThis as any).__piModeActive?.research) {
+				return void ctx.ui.notify("Leave research mode first (/research off).", "error");
+			}
 			await enterPlanning(ctx);
 			if (prompt) pi.sendUserMessage(prompt);
 			else ctx.ui.notify("Plan mode on. Describe what you want to plan.", "info");
@@ -529,13 +571,17 @@ export default function planSpecExtension(pi: ExtensionAPI): void {
 			.pop() as any;
 		if (entry?.data?.planning) {
 			planning = true;
+			modeFlagSet(true);
 			saved = entry.data.saved;
+			transcript = transcriptNormalize(entry.data.transcript);
 			subagentsWarned = false;
 			const cfg = loadConfig();
 			await subagentsCeilingApply(ctx, cfg);
 			pi.setActiveTools(planningToolsActive(cfg));
 			applyPlanningUi(ctx, cfg);
 		} else {
+			transcript = { prompts: [], faq: [] };
+			modeFlagSet(false);
 			subagentsCeilingDispose();
 		}
 	});
